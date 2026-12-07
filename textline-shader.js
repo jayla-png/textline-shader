@@ -9,6 +9,14 @@
  * or as a custom element:  <textline-shader tone="hazard"></textline-shader>
  *
  * Pipeline: aurora scene → blinds + ripple distortion → separable blur → dither + tint.
+ *
+ * v1.1.0 (2026-12): four options for one shader spanning two sections. All are off
+ * by default, so 1.0.0 embeds render exactly as before.
+ *   ripple.centre  [x, y]  ripple origin in element uv (0,0 = bottom left); null = frame centre
+ *   layout.base    number  bottom of the aurora frame in element uv; null = use anchorY
+ *   mirror         { enabled, at }  reflect everything below `at` (element uv y)
+ *   split          { enabled, at, soft, top, bottom }  tint above / below `at`;
+ *                  soft is the blend half-height in uv (0 = hard edge); top/bottom = { color, amount }
  */
 
 // ─── Tones ──────────────────────────────────────────────────────────────────
@@ -30,7 +38,8 @@ const BASE = {
       blend: 'pin-light', mix: 1, speed: 0.25,
     },
   ],
-  ripple: { strength: 1, frequency: 1, radius: 1, mouse: 0.2, speed: 0.32 },
+  // centre: [x, y] in element uv (0 = left / bottom); null keeps the frame centre.
+  ripple: { strength: 1, frequency: 1, radius: 1, mouse: 0.2, speed: 0.32, centre: null },
   blinds: { amount: 1, divisions: 0.08, distortion: 0.24, aberration: 1, speed: 0.28 },
   blur: 0.28,
   dither: { threshold: 0.4, mix: 0.5, scale: 1 },
@@ -39,7 +48,15 @@ const BASE = {
   // fill the height. On narrower ones (phones, portrait tablets) crop picks the frame size:
   // 0 shows the whole width scaled down, 1 fills the height and crops the sides, 0.5 sits between.
   // anchorX / anchorY place the frame when it is smaller than the element (0 = left / bottom).
-  layout: { crop: 0.5, zoom: 1, anchorX: 0.5, anchorY: 0 },
+  // base: element-uv height where the frame's bottom edge sits; null uses anchorY.
+  layout: { crop: 0.5, zoom: 1, anchorX: 0.5, anchorY: 0, base: null },
+  // ── Spanning one canvas across two sections (v1.1) ──
+  // mirror: everything below `at` (element uv, 0 = bottom) is a reflection of what is above it,
+  // so the ripple and aurora fold over the seam between two sections.
+  mirror: { enabled: false, at: 0.35 },
+  // split: replaces `tint` with a tint above `at` and another below it, blended over ±soft.
+  // soft 0 is a hard edge on the seam. Dark over Azure = top { #151515, 0.5 }, bottom amount 0.
+  split: { enabled: false, at: 0.35, soft: 0.04, top: { color: '#151515', amount: 0.5 }, bottom: { color: '#151515', amount: 0 } },
 }
 
 // Each tone is a partial override of BASE; aurora overrides are matched by index.
@@ -190,13 +207,15 @@ uniform sampler2D uTex;
 uniform vec2 uRes;      // frame size in px
 uniform vec4 uFrame;    // frame offset, frame scale (element uv)
 uniform vec2 uMouse;    // frame uv
+uniform vec2 uCentre;   // ripple centre, frame uv
+uniform vec2 uMirror;   // enabled, seam (element uv y)
 uniform vec4 uRipple;   // strength, frequency, phase, mouse follow
 uniform float uRadius;
 uniform vec4 uBlinds;   // amount, divisions 0-1, distortion 0-1, phase
 uniform float uAberration;
 
 vec2 ripple(vec2 uv, vec2 aspect) {
-  vec2 centre = 0.5 + (uMouse - 0.5) * uRipple.w;
+  vec2 centre = mix(uCentre, uMouse, uRipple.w);
   vec2 v = (uv - centre) * aspect;
   float d = length(v);
   vec2 dir = d > 1e-4 ? v / d : vec2(0.0, 1.0);
@@ -228,7 +247,9 @@ vec2 blinds(vec2 st, vec2 centre, float divisions, float power, float amount, fl
 
 void main() {
   vec2 aspect = vec2(uRes.x / uRes.y, 1.0);
-  vec2 uv = ripple((vUv - uFrame.xy) / uFrame.zw, aspect);
+  vec2 e = vUv;
+  if (uMirror.x > 0.5 && e.y < uMirror.y) e.y = 2.0 * uMirror.y - e.y;
+  vec2 uv = ripple((e - uFrame.xy) / uFrame.zw, aspect);
 
   float divisions = 2.0 + uBlinds.y * 30.0;
   float power = uBlinds.z * 4.0 + 1.0;
@@ -265,7 +286,9 @@ void main() {
 const FINISH = HEAD + `
 uniform sampler2D uTex;
 uniform vec3 uDither;  // threshold, mix, cell size (device px)
-uniform vec4 uTint;    // colour, amount (luminosity blend)
+uniform vec4 uTint;    // colour, amount (luminosity blend); above the seam when split
+uniform vec4 uTintB;   // below the seam when split
+uniform vec3 uSplit;   // enabled, seam (element uv y), soft
 
 float bayer2(vec2 a) { a = floor(a); return fract(a.x / 2.0 + a.y * a.y * 0.75); }
 float bayer16(vec2 a) {
@@ -286,7 +309,12 @@ void main() {
   float levels = 1.0 / max(uDither.x, 1e-4);
   float n = bayer16(gl_FragCoord.xy / uDither.z);
   c = mix(c, floor(c * levels + n) / levels, uDither.y);
-  if (uTint.a > 0.0) c = mix(uTint.rgb, withLuma(uTint.rgb, luma(c)), uTint.a);
+  vec4 tint = uTint;
+  if (uSplit.x > 0.5) {
+    float k = uSplit.z > 1e-4 ? smoothstep(uSplit.y - uSplit.z, uSplit.y + uSplit.z, vUv.y) : step(uSplit.y, vUv.y);
+    tint = mix(uTintB, uTint, k);
+  }
+  if (tint.a > 0.0) c = mix(tint.rgb, withLuma(tint.rgb, luma(c)), tint.a);
   outColor = vec4(c, 1.0);
 }`
 
@@ -503,13 +531,13 @@ export class TextlineShader {
 
   /** The 16:9 layout frame in element pixels: size, plus offset/scale in element uv. */
   frame(W, H) {
-    const { crop, zoom, anchorX, anchorY } = this.config.layout
+    const { crop, zoom, anchorX, anchorY, base } = this.config.layout
     const ratio = 16 / 9
     let fw = H * ratio
     if (W < fw) fw = W ** (1 - crop) * fw ** crop
     fw *= zoom
     const fh = fw / ratio
-    const ox = (W - fw) * anchorX, oy = (H - fh) * anchorY
+    const ox = (W - fw) * anchorX, oy = base == null ? (H - fh) * anchorY : base * H
     return { fw, fh, frame: [ox / W, oy / H, fw / W, fh / H] }
   }
 
@@ -553,6 +581,9 @@ export class TextlineShader {
     gl.uniform2f(u.uRes, fw, fh)
     gl.uniform4fv(u.uFrame, frame)
     gl.uniform2f(u.uMouse, (this.mouse[0] - frame[0]) / frame[2], (this.mouse[1] - frame[1]) / frame[3])
+    const rc = r.centre || [frame[0] + frame[2] / 2, frame[1] + frame[3] / 2]
+    gl.uniform2f(u.uCentre, (rc[0] - frame[0]) / frame[2], (rc[1] - frame[1]) / frame[3])
+    gl.uniform2f(u.uMirror, c.mirror.enabled ? 1 : 0, c.mirror.at)
     gl.uniform4f(u.uRipple, r.strength, r.frequency, (t * r.speed * 3) % TAU, r.mouse)
     gl.uniform1f(u.uRadius, r.radius)
     gl.uniform4f(u.uBlinds, b.amount, b.divisions, b.distortion, t * b.speed * 0.6)
@@ -572,7 +603,15 @@ export class TextlineShader {
     u = this.pass(this.programs.finish, null, blurB)
     const d = c.dither
     gl.uniform3f(u.uDither, d.threshold, d.mix, Math.max(0.25, d.scale))
-    gl.uniform4f(u.uTint, ...hexToRgb(c.tint.color), c.tint.amount)
+    const s = c.split
+    if (s.enabled) {
+      gl.uniform4f(u.uTint, ...hexToRgb(s.top.color), s.top.amount)
+      gl.uniform4f(u.uTintB, ...hexToRgb(s.bottom.color), s.bottom.amount)
+    } else {
+      gl.uniform4f(u.uTint, ...hexToRgb(c.tint.color), c.tint.amount)
+      gl.uniform4f(u.uTintB, 0, 0, 0, 0)
+    }
+    gl.uniform3f(u.uSplit, s.enabled ? 1 : 0, s.at, s.soft)
     gl.drawArrays(gl.TRIANGLES, 0, 3)
   }
 }
